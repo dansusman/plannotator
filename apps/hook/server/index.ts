@@ -63,7 +63,7 @@ import {
   startAnnotateServer,
   handleAnnotateServerReady,
 } from "@plannotator/server/annotate";
-import { type DiffType, getVcsContext, runVcsDiff } from "@plannotator/server/vcs";
+import { type DiffType, type FileMeta, getVcsContext, runVcsDiff } from "@plannotator/server/vcs";
 import { parsePRUrl, checkPRAuth, fetchPR, getCliName, getCliInstallUrl, getMRLabel, getMRNumberLabel, getDisplayRepo } from "@plannotator/server/pr";
 import { writeRemoteShareLink } from "@plannotator/server/share-url";
 import { resolveMarkdownFile, hasMarkdownFiles } from "@plannotator/shared/resolve-file";
@@ -193,6 +193,7 @@ if (args[0] === "sessions") {
   let gitContext: Awaited<ReturnType<typeof getVcsContext>> | undefined;
   let prMetadata: Awaited<ReturnType<typeof fetchPR>>["metadata"] | undefined;
   let initialDiffType: DiffType | undefined;
+  let initialFileMeta: Record<string, FileMeta> | undefined;
 
   if (isPRMode) {
     // --- PR Review Mode ---
@@ -234,11 +235,12 @@ if (args[0] === "sessions") {
   } else {
     // --- Local Review Mode ---
     gitContext = await getVcsContext();
-    initialDiffType = gitContext.vcsType === "p4" ? "p4-default" : "uncommitted";
+    initialDiffType = gitContext.vcsType === "p4" ? "p4-default" : gitContext.vcsType === "gitbutler" ? "gitbutler:workspace" : "uncommitted";
     const diffResult = await runVcsDiff(initialDiffType, gitContext.defaultBranch);
     rawPatch = diffResult.patch;
     gitRef = diffResult.label;
     diffError = diffResult.error;
+    initialFileMeta = diffResult.fileMeta;
   }
 
   const reviewProject = (await detectProjectName()) ?? "_unknown";
@@ -248,6 +250,7 @@ if (args[0] === "sessions") {
     rawPatch,
     gitRef,
     error: diffError,
+    fileMeta: initialFileMeta,
     origin: detectedOrigin,
     diffType: isPRMode ? undefined : (initialDiffType ?? "uncommitted"),
     gitContext,
