@@ -4,7 +4,7 @@ import type { DiffOption, WorktreeInfo } from '@plannotator/shared/types';
 import { buildFileTree, getAncestorPaths, getAllFolderPaths } from '../utils/buildFileTree';
 import { FileTreeNodeItem } from './FileTreeNode';
 import { getReviewSearchSideLabel, type ReviewSearchFileGroup, type ReviewSearchMatch } from '../utils/reviewSearch';
-import type { DiffFile } from '../types';
+import type { DiffFile, FileMeta } from '../types';
 
 interface FileTreeProps {
   files: DiffFile[];
@@ -26,6 +26,8 @@ interface FileTreeProps {
   activeWorktreePath?: string | null;
   onSelectWorktree?: (path: string | null) => void;
   currentBranch?: string;
+  vcsType?: string;
+  fileMeta?: Record<string, FileMeta>;
   stagedFiles?: Set<string>;
   onCopyRawDiff?: () => void;
   canCopyRawDiff?: boolean;
@@ -65,6 +67,8 @@ export const FileTree: React.FC<FileTreeProps> = ({
   activeWorktreePath,
   onSelectWorktree,
   currentBranch,
+  vcsType,
+  fileMeta,
   stagedFiles,
   onCopyRawDiff,
   canCopyRawDiff = false,
@@ -326,9 +330,11 @@ export const FileTree: React.FC<FileTreeProps> = ({
       {/* Diff type selector — always the same base options */}
       {diffOptions && diffOptions.length > 0 && onSelectDiff && (
         <div className="px-2 py-1.5 border-b border-border/30">
-          {worktrees && worktrees.length > 0 && (
+          {vcsType === 'gitbutler' ? (
+            <div className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1 px-0.5">GitButler Branch</div>
+          ) : worktrees && worktrees.length > 0 ? (
             <div className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1 px-0.5">View</div>
-          )}
+          ) : null}
           <div className="relative">
             <select
               value={activeDiffType || 'uncommitted'}
@@ -395,6 +401,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
               hideViewedFiles={hideViewedFiles}
               getAnnotationCount={getAnnotationCount}
               stagedFiles={stagedFiles}
+              fileMeta={fileMeta}
             />
           ))
         )}
