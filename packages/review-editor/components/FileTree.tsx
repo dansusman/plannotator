@@ -28,6 +28,7 @@ interface FileTreeProps {
   currentBranch?: string;
   vcsType?: string;
   fileMeta?: Record<string, FileMeta>;
+  hideLaneLabel?: boolean;
   stagedFiles?: Set<string>;
   onCopyRawDiff?: () => void;
   canCopyRawDiff?: boolean;
@@ -69,6 +70,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
   currentBranch,
   vcsType,
   fileMeta,
+  hideLaneLabel,
   stagedFiles,
   onCopyRawDiff,
   canCopyRawDiff = false,
@@ -331,7 +333,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
       {diffOptions && diffOptions.length > 0 && onSelectDiff && (
         <div className="px-2 py-1.5 border-b border-border/30">
           {vcsType === 'gitbutler' ? (
-            <div className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1 px-0.5">GitButler Branch</div>
+            <div className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1 px-0.5">GitButler</div>
           ) : worktrees && worktrees.length > 0 ? (
             <div className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1 px-0.5">View</div>
           ) : null}
@@ -402,6 +404,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
               getAnnotationCount={getAnnotationCount}
               stagedFiles={stagedFiles}
               fileMeta={fileMeta}
+              hideLaneLabel={hideLaneLabel}
             />
           ))
         )}
