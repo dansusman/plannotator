@@ -1,5 +1,13 @@
 import React, { useMemo, useRef, useEffect, useLayoutEffect, useCallback, useState } from 'react';
 import { FileDiff, type DiffLineAnnotation } from '@pierre/diffs/react';
+import { AttachedLanguages } from '@pierre/diffs';
+
+// pierre/diffs skips adding 'text' and 'ansi' to AttachedLanguages in
+// getSharedHighlighter (they're built-in shiki fallbacks, not grammar bundles).
+// Without this, areLanguagesAttached('text') always returns false for files
+// with unrecognized extensions, causing an infinite highlight → re-render loop.
+AttachedLanguages.add('text');
+AttachedLanguages.add('ansi');
 import { getSingularPatch, processFile } from '@pierre/diffs';
 import { CodeAnnotation, CodeAnnotationType, SelectedLineRange, DiffAnnotationMetadata, TokenAnnotationMeta, ConventionalLabel, ConventionalDecoration } from '@plannotator/ui/types';
 import type { DiffTokenEventBaseProps } from '@pierre/diffs';
