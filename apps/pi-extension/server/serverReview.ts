@@ -1,6 +1,8 @@
 import { execSync, spawnSync } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, watch as fsWatch } from "node:fs";
 import { createServer } from "node:http";
+import type { ServerResponse } from "node:http";
+import { join as pathJoin } from "node:path";
 import os from "node:os";
 
 import { Readable } from "node:stream";
@@ -190,6 +192,11 @@ export async function startReviewServer(options: {
 	let currentGitRef = options.gitRef;
 	let currentDiffType: DiffType = options.diffType || "uncommitted";
 	let currentError = options.error;
+
+	// SSE subscribers for live diff updates
+	const diffWatchers = new Set<ServerResponse>();
+	const DIFF_HEARTBEAT_MS = 30_000;
+	const diffFsWatchers: Array<ReturnType<typeof fsWatch>> = [];
 
 	// Agent jobs — background process manager (late-binds serverUrl via getter)
 	let serverUrl = "";
@@ -458,6 +465,31 @@ export async function startReviewServer(options: {
 				const message = err instanceof Error ? err.message : "Failed to switch diff";
 				json(res, { error: message }, 500);
 			}
+		} else if (url.pathname === "/api/diff/stream" && req.method === "GET") {
+			if (!hasLocalAccess || isPRMode) {
+				res.writeHead(404);
+				res.end();
+				return;
+			}
+			res.writeHead(200, {
+				"Content-Type": "text/event-stream",
+				"Cache-Control": "no-cache",
+				Connection: "keep-alive",
+			});
+			res.setTimeout(0);
+			diffWatchers.add(res);
+			const heartbeat = setInterval(() => {
+				try {
+					res.write(": heartbeat\n\n");
+				} catch {
+					clearInterval(heartbeat);
+					diffWatchers.delete(res);
+				}
+			}, DIFF_HEARTBEAT_MS);
+			req.on("close", () => {
+				clearInterval(heartbeat);
+				diffWatchers.delete(res);
+			});
 		} else if (url.pathname === "/api/pr-context" && req.method === "GET") {
 			if (!isPRMode || !prRef) {
 				json(res, { error: "Not in PR mode" }, 400);
@@ -712,6 +744,41 @@ export async function startReviewServer(options: {
 	const exitHandler = () => agentJobs.killAll();
 	process.once("exit", exitHandler);
 
+	// Watch .git for any changes and broadcast updated diff to SSE subscribers
+	if (hasLocalAccess && !isPRMode) {
+		const cwd = options.gitContext!.cwd ?? process.cwd();
+		const defaultBranch = options.gitContext!.defaultBranch ?? "main";
+		const gitDir = pathJoin(cwd, ".git");
+
+		let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+		const triggerRefresh = () => {
+			if (debounceTimer) clearTimeout(debounceTimer);
+			debounceTimer = setTimeout(() => {
+				(async () => {
+					try {
+						const result = await runGitDiff(currentDiffType, defaultBranch, cwd);
+						if (result.patch === currentPatch) return;
+						currentPatch = result.patch;
+						currentGitRef = result.label;
+						currentError = result.error;
+						const payload = `data: ${JSON.stringify({
+							rawPatch: currentPatch,
+							gitRef: currentGitRef,
+							...(currentError && { error: currentError }),
+						})}\n\n`;
+						for (const res of diffWatchers) {
+							try { res.write(payload); } catch { diffWatchers.delete(res); }
+						}
+					} catch { /* silent */ }
+				})();
+			}, 300);
+		};
+
+		try {
+			diffFsWatchers.push(fsWatch(gitDir, { recursive: false }, triggerRefresh));
+		} catch { /* .git not accessible, skip watching */ }
+	}
+
 	if (options.onReady) {
 		options.onReady(serverUrl, isRemote, port);
 	}
@@ -723,6 +790,7 @@ export async function startReviewServer(options: {
 		isRemote,
 		waitForDecision: () => decisionPromise,
 		stop: () => {
+			for (const w of diffFsWatchers) w.close();
 			process.removeListener("exit", exitHandler);
 			agentJobs.killAll();
 			aiSessionManager?.disposeAll();

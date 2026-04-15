@@ -9,9 +9,11 @@
  *   PLANNOTATOR_PORT   - Fixed port to use (default: random locally, 19432 for remote)
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import { isRemoteSession, getServerHostname, getServerPort } from "./remote";
 import type { Origin } from "@plannotator/shared/agents";
-import { type DiffType, type FileMetadata, type GitContext, runVcsDiff, getVcsFileContentsForDiff, canStageFiles, stageFile, unstageFile, resolveVcsCwd, validateFilePath } from "./vcs";
+import { type DiffType, type FileMetadata, type GitContext, runVcsDiff, getVcsContext, getVcsFileContentsForDiff, canStageFiles, stageFile, unstageFile, resolveVcsCwd, validateFilePath } from "./vcs";
 import { getRepoInfo } from "./repo";
 import { handleImage, handleUpload, handleAgents, handleServerReady, handleDraftSave, handleDraftLoad, handleDraftDelete, handleFavicon, type OpencodeClient } from "./shared-handlers";
 import { contentHash, deleteDraft } from "./draft";
@@ -128,6 +130,13 @@ export async function startReviewServer(
   let currentDiffType: DiffType = options.diffType || "uncommitted";
   let currentError = options.error;
   let currentFileMetadata: Record<string, FileMetadata> | undefined = options.fileMeta;
+
+  // SSE subscribers for live diff updates
+  const diffWatchers = new Set<ReadableStreamDefaultController>();
+  const diffEncoder = new TextEncoder();
+  const DIFF_HEARTBEAT_MS = 30_000;
+  const diffFsWatchers: Array<ReturnType<typeof fs.watch>> = [];
+  let currentGitContext = gitContext;
 
   // Agent jobs — background process manager (late-binds serverUrl via getter)
   let serverUrl = "";
@@ -424,6 +433,41 @@ export async function startReviewServer(
             }
           }
 
+          // API: SSE stream for live diff updates (local mode only, no-op in PR mode)
+          if (url.pathname === "/api/diff/stream" && req.method === "GET") {
+            if (!hasLocalAccess || isPRMode) {
+              return new Response(null, { status: 404 });
+            }
+            server.timeout(req, 0);
+            let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+            let ctrl!: ReadableStreamDefaultController;
+            const stream = new ReadableStream({
+              start(controller) {
+                ctrl = controller;
+                diffWatchers.add(controller);
+                heartbeatTimer = setInterval(() => {
+                  try {
+                    controller.enqueue(diffEncoder.encode(": heartbeat\n\n"));
+                  } catch {
+                    if (heartbeatTimer) clearInterval(heartbeatTimer);
+                    diffWatchers.delete(controller);
+                  }
+                }, DIFF_HEARTBEAT_MS);
+              },
+              cancel() {
+                if (heartbeatTimer) clearInterval(heartbeatTimer);
+                diffWatchers.delete(ctrl);
+              },
+            });
+            return new Response(stream, {
+              headers: {
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                Connection: "keep-alive",
+              },
+            });
+          }
+
           // API: Fetch PR context (comments, checks, merge status) — PR mode only
           if (url.pathname === "/api/pr-context" && req.method === "GET") {
             if (!isPRMode) {
@@ -715,6 +759,82 @@ export async function startReviewServer(
   const exitHandler = () => agentJobs.killAll();
   process.once("exit", exitHandler);
 
+  // Watch .git (and .git/gitbutler if present) for changes, broadcast updated diff + gitContext
+  if (hasLocalAccess && !isPRMode) {
+    const cwd = gitContext!.cwd ?? process.cwd();
+    const defaultBranch = gitContext!.defaultBranch ?? "main";
+    const gitDir = path.join(cwd, ".git");
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const triggerRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        (async () => {
+          let diffChanged = false;
+          let metaChanged = false;
+          let ctxChanged = false;
+
+          try {
+            const result = await runVcsDiff(currentDiffType, defaultBranch, cwd);
+            const newMetaStr = JSON.stringify(result.fileMeta);
+            const prevMetaStr = JSON.stringify(currentFileMetadata);
+            if (result.patch !== currentPatch) {
+              currentPatch = result.patch;
+              currentGitRef = result.label;
+              currentError = result.error;
+              currentFileMetadata = result.fileMeta;
+              diffChanged = true;
+            } else if (newMetaStr !== prevMetaStr) {
+              currentError = result.error;
+              currentFileMetadata = result.fileMeta;
+              metaChanged = true;
+            }
+          } catch { /* silent */ }
+
+          try {
+            const newCtx = await getVcsContext(cwd);
+            if (
+              newCtx.currentBranch !== currentGitContext?.currentBranch ||
+              JSON.stringify(newCtx.diffOptions) !== JSON.stringify(currentGitContext?.diffOptions) ||
+              JSON.stringify(newCtx.virtualBranches) !== JSON.stringify(currentGitContext?.virtualBranches)
+            ) {
+              currentGitContext = newCtx;
+              ctxChanged = true;
+            }
+          } catch { /* silent */ }
+
+          if (!diffChanged && !metaChanged && !ctxChanged) return;
+
+          const payload: Record<string, unknown> = {};
+          if (diffChanged) {
+            payload.rawPatch = currentPatch;
+            payload.gitRef = currentGitRef;
+            if (currentError) payload.error = currentError;
+          }
+          if (diffChanged || metaChanged) {
+            if (currentFileMetadata) payload.fileMeta = currentFileMetadata;
+          }
+          if (ctxChanged) payload.gitContext = currentGitContext;
+
+          const encoded = diffEncoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+          for (const ctrl of diffWatchers) {
+            try { ctrl.enqueue(encoded); } catch { diffWatchers.delete(ctrl); }
+          }
+        })();
+      }, 300);
+    };
+
+    try {
+      diffFsWatchers.push(fs.watch(gitDir, { recursive: false }, triggerRefresh));
+    } catch { /* .git not accessible */ }
+
+    // Also watch .git/gitbutler/ for virtual branch changes (GitButler repos only)
+    try {
+      const gitbutlerDir = path.join(gitDir, "gitbutler");
+      diffFsWatchers.push(fs.watch(gitbutlerDir, { recursive: false }, triggerRefresh));
+    } catch { /* not a GitButler repo, skip */ }
+  }
+
   // Notify caller that server is ready
   if (onReady) {
     onReady(serverUrl, isRemote, port);
@@ -726,6 +846,7 @@ export async function startReviewServer(
     isRemote,
     waitForDecision: () => decisionPromise,
     stop: () => {
+      for (const w of diffFsWatchers) w.close();
       process.removeListener("exit", exitHandler);
       agentJobs.killAll();
       aiSessionManager.disposeAll();

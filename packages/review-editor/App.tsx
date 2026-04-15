@@ -122,6 +122,7 @@ const ReviewApp: React.FC = () => {
   const [openSettingsMenu, setOpenSettingsMenu] = useState(false);
   const [showNoAnnotationsDialog, setShowNoAnnotationsDialog] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isApiMode, setIsApiMode] = useState(false);
   const diffStyle = useConfigValue('diffStyle');
   const diffOverflow = useConfigValue('diffOverflow');
   const diffIndicators = useConfigValue('diffIndicators');
@@ -640,6 +641,7 @@ const ReviewApp: React.FC = () => {
         isWSL?: boolean;
         serverConfig?: { displayName?: string; gitUser?: string };
       }) => {
+        setIsApiMode(true);
         // Initialize config store with server-provided values (config file > cookie > default)
         configStore.init(data.serverConfig);
         // gitUser drives the "Use git name" button in Settings; stays undefined (button hidden) when unavailable
@@ -687,6 +689,36 @@ const ReviewApp: React.FC = () => {
       })
       .finally(() => setIsLoading(false));
   }, []);
+
+  // Subscribe to live diff updates (local mode only — skipped in PR/demo mode)
+  useEffect(() => {
+    if (!isApiMode || prMetadata) return;
+    const es = new EventSource('/api/diff/stream');
+    es.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data) as {
+          rawPatch?: string;
+          gitRef?: string;
+          gitContext?: GitContext;
+          fileMeta?: Record<string, FileMetadata>;
+          error?: string;
+        };
+        if (data.rawPatch !== undefined) {
+          const nextFiles = parseDiffToFiles(data.rawPatch);
+          setDiffData(prev => prev ? { ...prev, rawPatch: data.rawPatch!, gitRef: data.gitRef ?? prev.gitRef } : prev);
+          setFiles(nextFiles);
+          setActiveFileIndex(prev => prev < nextFiles.length ? prev : 0);
+        }
+        if (data.fileMeta !== undefined) setFileMeta(data.fileMeta);
+        if (data.error !== undefined) setDiffError(data.error || null);
+        if (data.gitContext !== undefined) {
+          setGitContext(data.gitContext);
+          setDiffData(prev => prev ? { ...prev, gitContext: data.gitContext } : prev);
+        }
+      } catch { /* ignore malformed events */ }
+    };
+    return () => es.close();
+  }, [isApiMode, prMetadata]);
 
   // Show diff type setup dialog only after AI setup dialog is dismissed (avoid stacking)
   useEffect(() => {
